@@ -1,0 +1,25 @@
+# ============================================================
+# PromptGuard — Python Dependencies
+# Install with: pip install -r requirements.txt
+# ============================================================
+
+# Frontend
+streamlit==1.67.0
+
+# Google Gemini AI SDK (official current SDK — NOT google-generativeai)
+google-genai==3.6.1
+
+# Visualisation
+plotly==7.1.0
+
+# Data handling
+pandas==3.1.1
+
+# Environment variable management
+python-dotenv==1.2.4
+
+# Testing
+pytest==9.2.0
+
+# Downloadable PDF reports
+reportlab==5.1.0

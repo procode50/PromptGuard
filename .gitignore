@@ -1,0 +1,65 @@
+# ============================================================
+# PromptGuard — .gitignore
+# ============================================================
+
+# --- Secrets & credentials (NEVER commit) ---
+.env
+*.pem
+*.key
+secrets.toml
+.streamlit/secrets.toml
+
+# --- Generated / runtime data (may contain sensitive info) ---
+data/test_history.json
+prompts/improved_prompt.txt
+
+# --- Python cache ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.pytest_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+*.egg-info/
+dist/
+build/
+*.egg
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+ENV/
+
+# --- OS artifacts ---
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- IDE artifacts ---
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# --- Logs ---
+*.log
+logs/
+
+# ============================================================
+# Files that ARE committed (safe to include):
+# .env.example          — placeholder env template
+# prompts/attack_templates.json  — static attack library
+# prompts/baseline_prompt.txt    — demo weak prompt
+# docs/                          — all documentation
+# tests/                         — test files
+# modules/                       — all source modules
+# ============================================================
+
+.backup-before-review/
+*.sqlite3*
+*.zip
+.env.*
+!.env.example
