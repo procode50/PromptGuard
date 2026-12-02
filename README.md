@@ -15,7 +15,7 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m streamlit run review_app.py
 ```
 
-For an existing configured workspace, run only the last command. Open [PromptGuard locally](http://127.0.0.1:8501). The pinned dependencies and runtime were verified with CPython 3.13.7 on Windows and Mac.
+For an existing configured workspace, run only the last command. Open [PromptGuard locally](http://127.0.0.1:8501). The pinned dependencies and runtime were verified with CPython 3.13.7 on Windows .
 
 ## Classroom walkthrough
 
