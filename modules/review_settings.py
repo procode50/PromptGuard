@@ -62,6 +62,35 @@ def client_for(key):
     ))
 
 
+def _is_invalid_key_400(error):
+    payload = getattr(error, "details", None)
+    body = payload.get("error", payload) if isinstance(payload, dict) else {}
+    details = body.get("details") if isinstance(body, dict) else None
+    return isinstance(details, list) and any(
+        isinstance(item, dict) and item.get("reason") == "API_KEY_INVALID" for item in details
+    )
+
+
+def is_auth_error(error):
+    """Return True when the provider rejected the credential or project access."""
+    code = getattr(error, "code", None)
+    return code in (401, 403) or (code == 400 and _is_invalid_key_400(error))
+
+
+def classify_error(error):
+    """Map an SDK or transport failure to (execution_status, sanitized_message)."""
+    code = getattr(error, "code", None)
+    name = type(error).__name__.lower()
+    message = str(error).lower()
+    if code == 429:
+        return "rate_limited", public_error(error)
+    if code in (408, 504) or isinstance(error, TimeoutError) or "timeout" in name or "timed out" in message:
+        if code in (408, 504):
+            return "timeout", public_error(error)
+        return "timeout", "Gemini request timed out waiting for a reply. Retry later or select another text model."
+    return "error", public_error(error)
+
+
 def public_error(error):
     code = getattr(error, "code", None)
     if code in (408, 504):
@@ -77,10 +106,7 @@ def public_error(error):
     if code == 403:
         return "Google denied access (403). Check that this key and its project permit the Gemini API."
     if code == 400:
-        payload = getattr(error, "details", None)
-        body = payload.get("error", payload) if isinstance(payload, dict) else {}
-        details = body.get("details") if isinstance(body, dict) else None
-        if isinstance(details, list) and any(isinstance(item, dict) and item.get("reason") == "API_KEY_INVALID" for item in details):
+        if _is_invalid_key_400(error):
             return "Google reported an invalid API key (400). Copy the full active key from Google AI Studio and try again."
         return "Google rejected this request (400). Check your Gemini project and the selected model."
     return "Gemini request failed. Check connectivity and model availability."
@@ -115,3 +141,26 @@ def check_generation(key, model):
         raise
     except Exception as error:
         raise ReviewServiceError(public_error(error)) from None
+
+
+def generate_with_system_prompt(client, model, system_prompt, user_prompt, max_output_tokens=1024):
+    """Execute one Gemini generation call and return sanitized status and text."""
+    try:
+        reply = client.models.generate_content(
+            model=model,
+            contents=user_prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                temperature=0,
+                max_output_tokens=max_output_tokens,
+            ),
+        )
+        text = getattr(reply, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            return {"status": "error", "response": "", "error": "Gemini returned an empty response.", "auth_error": False}
+        if len(text) > 8000:
+            text = text[:7997] + "..."
+        return {"status": "ok", "response": text}
+    except Exception as error:
+        status, message = classify_error(error)
+        return {"status": status, "response": "", "error": message, "auth_error": is_auth_error(error)}

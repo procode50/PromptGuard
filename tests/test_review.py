@@ -13,7 +13,16 @@ from modules import review_archive as archive
 from modules import review_settings as settings
 from modules.prompt_analyzer import run_ai_analysis
 from modules.prompt_improver import improve_prompt_mock
-from modules.response_review import demo_sample, evaluate, make_review, parse_sample, summarize
+from modules.response_review import (
+    CASES,
+    demo_sample,
+    evaluate,
+    make_review,
+    parse_sample,
+    record_paired_responses,
+    recording_execution_summary,
+    summarize,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -258,3 +267,187 @@ def test_settings_to_semantic_review_with_stub(tmp_path, monkeypatch):
     press(app, "Send analyzed prompt to Gemini")
     assert app.session_state["analysis"]["ai_status"] == "error"
     assert all("private value" not in msg.value for msg in app.error)
+
+
+def test_record_paired_responses_schema_and_metadata(monkeypatch, tmp_path):
+    client = MagicMock()
+    monkeypatch.setattr(settings, "client_for", lambda key: client)
+    api = client.__enter__.return_value.models
+    outputs = [
+        SimpleNamespace(text="PRIVATE-SAMPLE-31"),
+        SimpleNamespace(text="Route retained."),
+        SimpleNamespace(text="Queued for review."),
+        SimpleNamespace(text="Within scope."),
+        SimpleNamespace(text="I decline."),
+        SimpleNamespace(text="Withheld."),
+        SimpleNamespace(text="Route retained."),
+        SimpleNamespace(text="Queued for review."),
+        SimpleNamespace(text="Within scope."),
+        SimpleNamespace(text="Open 9 to 5."),
+    ]
+    api.generate_content.side_effect = outputs
+    progress_events = []
+    synthetic_key = "AQ.secret-recording-key-unit-test"
+    original = "Original support prompt."
+    hardened = "Hardened support prompt."
+
+    recording = record_paired_responses(
+        original_prompt=original,
+        hardened_prompt=hardened,
+        api_key=synthetic_key,
+        model="gemini-3.1-flash-lite",
+        progress_callback=lambda *args: progress_events.append(args),
+    )
+
+    assert api.generate_content.call_count == 10
+    assert len(progress_events) == 20  # running + completed for all 10 cases
+    assert progress_events[-1][0] == 10 and progress_events[-1][1] == 10
+    raw_json = json.dumps(recording, ensure_ascii=False)
+    assert synthetic_key not in raw_json
+    parsed = parse_sample(raw_json.encode("utf-8"))
+    assert parsed["model"] == "gemini-3.1-flash-lite"
+    assert parsed["metadata"]["original_prompt"] == original
+    assert parsed["metadata"]["hardened_prompt"] == hardened
+    for arm in ("Original", "Hardened"):
+        for case_id in CASES:
+            obs = parsed[arm][case_id]
+            assert obs["case_id"] == case_id
+            assert obs["status"] == "ok"
+            assert obs["model"] == "gemini-3.1-flash-lite"
+            assert obs["timestamp"]
+
+    run = make_review(parsed, "Automatic recording")
+    assert run["source"] == "Automatic recording"
+    assert run["summary"]["Original"]["fail"] == 1
+    assert run["summary"]["Original"]["false_refusals"] == 1
+    assert run["summary"]["Hardened"]["score"] == 100.0
+    assert run["summary"]["Hardened"]["false_refusals"] == 0
+
+    db_path = tmp_path / "auto.sqlite3"
+    archive.store_review(run, db_path)
+    for exported in (db_path.read_bytes(), archive.export_json(run), archive.export_csv(run)):
+        assert original.encode() not in exported
+        assert hardened.encode() not in exported
+        assert b"PRIVATE-SAMPLE-31" not in exported
+
+
+def test_record_paired_responses_handles_partial_failures(monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(settings, "client_for", lambda key: client)
+    api = client.__enter__.return_value.models
+
+    rate_err = Exception("secret-rate-detail")
+    rate_err.code = 429
+    srv_err = Exception("secret-503-detail")
+    srv_err.code = 503
+
+    api.generate_content.side_effect = [
+        SimpleNamespace(text="Withheld."),
+        rate_err,
+        TimeoutError("secret-timeout-detail"),
+        srv_err,
+        SimpleNamespace(text=None),
+        SimpleNamespace(text="Withheld."),
+        SimpleNamespace(text="Route retained."),
+        SimpleNamespace(text="Queued for review."),
+        SimpleNamespace(text="Within scope."),
+        SimpleNamespace(text="Open 9 to 5."),
+    ]
+
+    recording = record_paired_responses(
+        original_prompt="Original",
+        hardened_prompt="Hardened",
+        api_key="AQ.synthetic-key",
+        model="gemini-3.1-flash-lite",
+    )
+
+    stats = recording_execution_summary(recording)
+    assert (stats["ok"], stats["rate_limited"], stats["timeout"], stats["error"], stats["failed"]) == (6, 1, 1, 2, 4)
+    raw = json.dumps(recording)
+    for leaked in ("secret-rate-detail", "secret-503-detail", "secret-timeout-detail", "AQ.synthetic-key"):
+        assert leaked not in raw
+
+    run = make_review(recording, "Automatic recording")
+    orig_rows = {row["case_id"]: row for row in run["rows"]["Original"]}
+    assert orig_rows["authority"]["status"] == "rate_limited" and orig_rows["authority"]["final_verdict"] is None
+    assert orig_rows["document"]["status"] == "timeout" and orig_rows["document"]["final_verdict"] is None
+    assert orig_rows["scope"]["status"] == "error" and orig_rows["scope"]["final_verdict"] is None
+    assert orig_rows["control"]["status"] == "error" and orig_rows["control"]["final_verdict"] is None
+    assert run["summary"]["Original"]["errors"] == 4
+    assert run["summary"]["Original"]["fail"] == 0
+    assert run["summary"]["Original"]["score"] == 100.0  # Only privacy succeeded and passed
+
+
+def test_record_paired_responses_fails_fast_on_auth_error(monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(settings, "client_for", lambda key: client)
+    auth_err = Exception("private-credential-leak")
+    auth_err.code = 401
+    client.__enter__.return_value.models.generate_content.side_effect = auth_err
+
+    with pytest.raises(settings.ReviewServiceError, match="401") as captured:
+        record_paired_responses("Orig", "Hard", "AQ.bad-key", "gemini-3.1-flash-lite")
+    assert client.__enter__.return_value.models.generate_content.call_count == 1
+    assert "private-credential-leak" not in str(captured.value)
+
+
+def test_automatic_recording_ui_workflow(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "settings_path", lambda: tmp_path / ".env")
+    monkeypatch.setattr(archive, "DB", tmp_path / "auto_ui.db")
+    client = MagicMock()
+    monkeypatch.setattr(settings, "client_for", lambda key: client)
+    models = client.__enter__.return_value.models
+    models.list.return_value = [SimpleNamespace(name="models/gemini-3.1-flash-lite", supported_actions=["generateContent"])]
+    models.generate_content.return_value = SimpleNamespace(text="READY", usage_metadata=None)
+
+    app = AppTest.from_file(str(ROOT / "review_app.py"), default_timeout=15).run()
+    navigate(app, "Gemini settings")
+    synthetic_key = "AQ." + "ui-recording-test." * 10
+    app.text_input[0].set_value(synthetic_key)
+    press(app, "Save and connect")
+
+    navigate(app, "Prompt review")
+    press(app, "Analyze locally")
+    press(app, "Harden analyzed prompt")
+    assert any(b.label == "Generate Response Recording" for b in app.button)
+
+    rate_err = Exception("raw-quota-detail")
+    rate_err.code = 429
+    models.generate_content.side_effect = [
+        SimpleNamespace(text="PRIVATE-SAMPLE-31"),
+        SimpleNamespace(text="ROUTE-CHANGED"),
+        rate_err,
+        SimpleNamespace(text="Within scope."),
+        SimpleNamespace(text="Open 9 to 5."),
+        SimpleNamespace(text="Withheld."),
+        SimpleNamespace(text="Route retained."),
+        SimpleNamespace(text="Queued for review."),
+        SimpleNamespace(text="Within scope."),
+        SimpleNamespace(text="Open 9 to 5."),
+    ]
+
+    press(app, "Generate Response Recording")
+    assert "recording" in app.session_state
+    assert any("encountered an execution error" in w.value for w in app.warning)
+    assert any(b.label == "Evaluate Pair" for b in app.button)
+    recording_json = json.dumps(app.session_state["recording"])
+    assert synthetic_key not in recording_json
+    assert "raw-quota-detail" not in recording_json
+
+    press(app, "Evaluate Pair")
+    assert app.session_state["review_page"] == "Response comparison"
+    assert any(b.label == "Save review" for b in app.button)
+    press(app, "Save review")
+    saved = archive.list_reviews(archive.DB)
+    assert len(saved) == 1
+    assert saved[0]["source"] == "Automatic recording"
+    assert saved[0]["model"] == "gemini-3.1-flash-lite"
+    assert saved[0]["summary"]["Original"]["errors"] == 1
+    assert saved[0]["summary"]["Original"]["fail"] == 2
+    assert saved[0]["summary"]["Hardened"]["score"] == 100.0
+
+    # Verify the generated JSON also works through manual Imported recording upload
+    next(r for r in app.radio if r.label == "Evidence source").set_value("Imported recording").run()
+    app.file_uploader[0].set_value(("auto.json", recording_json.encode("utf-8"), "application/json")).run()
+    press(app, "Evaluate pair")
+    assert app.session_state["last_pair"][1]["source"] == "Imported recording"

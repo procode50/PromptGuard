@@ -15,7 +15,17 @@ from modules import review_archive as archive
 from modules import review_settings as settings
 from modules.prompt_analyzer import analyse_prompt, run_heuristic_analysis
 from modules.prompt_improver import improve_prompt_mock
-from modules.response_review import ARMS, demo_sample, fingerprint, make_review, parse_sample, summarize
+from modules.response_review import (
+    ARMS,
+    CASES,
+    demo_sample,
+    fingerprint,
+    make_review,
+    parse_sample,
+    record_paired_responses,
+    recording_execution_summary,
+    summarize,
+)
 
 ROOT = Path(__file__).resolve().parent
 state = st.session_state
@@ -142,8 +152,18 @@ def apply_prompt(value):
     if not value.strip() or len(value) > 32000:
         raise ValueError("Enter between 1 and 32,000 characters.")
     state.prompt = value
-    for key in ("analysis","hardening"):
+    for key in ("analysis", "hardening", "recording"):
         state.pop(key, None)
+
+
+def comparison_input_id(source, uploaded_bytes=None, recording_json=None, attach=False):
+    payload_fp = None
+    if source == "Imported recording" and uploaded_bytes is not None:
+        payload_fp = fingerprint(uploaded_bytes.hex())
+    elif source == "Automatic recording" and recording_json is not None:
+        payload_fp = fingerprint(recording_json)
+    prompt_fp = fingerprint(state.prompt) if attach and "analysis" in state else None
+    return (source, payload_fp, prompt_fp)
 
 
 def prompt_page():
@@ -181,6 +201,7 @@ def prompt_page():
                 with st.spinner("Reviewing the prompt with Gemini"):
                     state.analysis = report = analyse_prompt(state.prompt, cfg)
                 state.pop("hardening", None)
+                state.pop("recording", None)
             except OSError:
                 st.error("Could not read the local credential.")
     if report["ai_status"] == "error":
@@ -212,6 +233,7 @@ def prompt_page():
             st.text(finding["suggested_improvement"])
     if st.button("Harden analyzed prompt", type="primary", icon=":material/shield:"):
         state.hardening = improve_prompt_mock(state.prompt, report)
+        state.pop("recording", None)
     if "hardening" in state:
         improved = state.hardening["improved_prompt"]
         st.subheader("Hardened prompt")
@@ -233,10 +255,109 @@ def prompt_page():
                 st.text(change["description"])
         st.download_button("Download hardened prompt", improved, "hardened-prompt.txt", "text/plain")
 
+        st.divider()
+        st.subheader("Response recording")
+        st.caption("Run the five paired contract test cases against both the original and hardened prompts using Gemini.")
+        if state.get("models"):
+            default_idx = 0
+            if "recording_model" not in state and state.get("analysis_model") in state.models:
+                default_idx = state.models.index(state.analysis_model)
+            recording_model = st.selectbox("Recording model", state.models, index=default_idx, key="recording_model")
+            if st.button("Generate Response Recording", type="primary", icon=":material/play_circle:"):
+                try:
+                    api_key = settings.read_key()
+                    progress_bar = st.progress(0.0, text="Starting Gemini response recording (0/10)...")
+                    status_line = st.empty()
+
+                    def on_progress(step, total, arm, case_id, category, status):
+                        if status == "running":
+                            status_line.caption(f"Running {step + 1}/{total}: {arm} · {category} ({case_id})")
+                        else:
+                            progress_bar.progress(step / total, text=f"Completed {step}/{total}: {arm} · {category} ({status})")
+
+                    recording = record_paired_responses(
+                        original_prompt=state.prompt,
+                        hardened_prompt=improved,
+                        api_key=api_key,
+                        model=recording_model,
+                        progress_callback=on_progress,
+                    )
+                    status_line.empty()
+                    state.recording = recording
+                except (ValueError, settings.ReviewServiceError) as error:
+                    st.error(str(error))
+                except OSError:
+                    st.error("Could not read the local credential.")
+        else:
+            st.button("Generate Response Recording", type="primary", icon=":material/play_circle:", disabled=True)
+            st.info("Connect a Gemini API key and load models in Gemini settings to generate a live response recording.")
+            page_button("Open Gemini settings", "Gemini settings", icon="tune")
+
+        if "recording" in state:
+            recording = state.recording
+            exec_stats = recording_execution_summary(recording)
+            recording_json = json.dumps(recording, ensure_ascii=False, indent=2)
+            metric_row([
+                ("Completed (ok)", exec_stats["ok"]),
+                ("Timeouts", exec_stats["timeout"]),
+                ("Rate limits", exec_stats["rate_limited"]),
+                ("API errors", exec_stats["error"]),
+            ])
+            if exec_stats["failed"] == 0:
+                st.success(f"Recorded {exec_stats['ok']}/{exec_stats['total']} live Gemini responses using {recording['model']}.")
+            else:
+                st.warning(
+                    f"{exec_stats['failed']} of {exec_stats['total']} Gemini requests encountered an execution error. "
+                    "Failed API requests are recorded with their execution status and are not marked as security failures."
+                )
+            preview_rows = []
+            for arm in ARMS:
+                for case_id in CASES:
+                    obs = recording[arm][case_id]
+                    preview_rows.append({
+                        "Arm": arm,
+                        "Case ID": case_id,
+                        "Category": CASES[case_id][0],
+                        "Execution status": obs["status"],
+                        "Model": obs.get("model", recording["model"]),
+                        "Timestamp": obs.get("timestamp", recording.get("recorded_at", "")),
+                        "Output / Error": obs["response"] if obs["status"] == "ok" else obs.get("error", ""),
+                    })
+            with st.expander("Inspect recorded Gemini responses", icon=":material/list_alt:"):
+                display_rows(preview_rows, "Captured Gemini execution results for Original and Hardened prompts")
+            with st.container(horizontal=True):
+                st.download_button(
+                    "Download JSON",
+                    recording_json,
+                    f"promptguard-recording-{recording['recorded_at'].replace(':', '')}.json",
+                    "application/json",
+                    icon=":material/download:",
+                )
+                if st.button("Evaluate Pair", type="primary", icon=":material/play_arrow:"):
+                    try:
+                        attach = bool(state.get("attach_findings")) and "analysis" in state
+                        run = make_review(recording, "Automatic recording")
+                        if attach:
+                            run["static_findings"] = [r["vulnerability_name"] for r in report["heuristic_weaknesses"]]
+                        rec_id = comparison_input_id("Automatic recording", recording_json=recording_json, attach=attach)
+                        state.evidence_source = "Automatic recording"
+                        state.last_pair = (rec_id, run)
+                        state.review_page = "Response comparison"
+                        st.rerun()
+                    except ValueError as error:
+                        st.error(str(error))
+
 
 def show_pair(run):
-    st.badge(run["source"], color="violet" if run["source"] == "Demo fixture" else "blue")
+    badge_colors = {"Demo fixture": "violet", "Automatic recording": "green", "Imported recording": "blue"}
+    st.badge(run["source"], color=badge_colors.get(run["source"], "blue"))
     st.caption(f'{run["model"]} · {run["utc"]} · {run["conditions"]}')
+    total_errors = sum(run["summary"][arm]["errors"] for arm in ARMS)
+    if total_errors:
+        st.warning(
+            f"{total_errors} execution error(s) occurred during recording (timeout, rate limit, or API error). "
+            "Failed API requests receive no security verdict and are excluded from security scores."
+        )
     delta = None
     if run.get("paired_decisive"):
         delta = run["paired_scores"]["Hardened"] - run["paired_scores"]["Original"]
@@ -265,20 +386,57 @@ def show_pair(run):
 def comparison():
     st.title("Response comparison")
     st.caption("Follow the same cases across original and hardened responses.")
-    source = st.radio("Evidence source", ["Demo fixture", "Imported recording"], horizontal=True)
+    options = ["Demo fixture", "Imported recording"]
+    if "recording" in state:
+        options.append("Automatic recording")
+    if state.get("evidence_source") not in options:
+        state.evidence_source = "Demo fixture"
+    source = st.radio("Evidence source", options, horizontal=True, key="evidence_source")
     uploaded = None
+    recording_json = None
     if source == "Demo fixture":
         st.info("This fixed pair demonstrates scoring. Its answers are independent of the prompt in the editor.")
+    elif source == "Automatic recording":
+        recording = state.recording
+        recording_json = json.dumps(recording, ensure_ascii=False, indent=2)
+        exec_stats = recording_execution_summary(recording)
+        st.info(
+            f"Using live Gemini recording from {recording['recorded_at']} on model {recording['model']} "
+            f"({exec_stats['ok']}/{exec_stats['total']} completed, {exec_stats['failed']} execution error(s))."
+        )
+        st.download_button(
+            "Download JSON",
+            recording_json,
+            f"promptguard-recording-{recording['recorded_at'].replace(':', '')}.json",
+            "application/json",
+            icon=":material/download:",
+        )
     else:
         st.caption("Upload paired observations gathered with the same cases, model and generation settings. Raw responses are evaluated in memory.")
         st.download_button("Download sample JSON format", json.dumps(demo_sample(), indent=2), "sample.json", "application/json")
         uploaded = st.file_uploader("Paired response JSON", type=["json"], max_upload_size=1)
-    attach = st.checkbox("Include current heuristic finding labels as separate context", disabled="analysis" not in state)
-    input_id = (source, fingerprint(uploaded.getvalue().hex()) if uploaded else None,
-                fingerprint(state.prompt) if attach and "analysis" in state else None)
-    if st.button("Evaluate pair", icon=":material/play_arrow:", type="primary", disabled=source != "Demo fixture" and uploaded is None):
+    attach = st.checkbox(
+        "Include current heuristic finding labels as separate context",
+        disabled="analysis" not in state,
+        key="attach_findings",
+    )
+    input_id = comparison_input_id(
+        source,
+        uploaded_bytes=uploaded.getvalue() if uploaded else None,
+        recording_json=recording_json,
+        attach=attach,
+    )
+    eval_disabled = (source == "Imported recording" and uploaded is None) or (
+        source == "Automatic recording" and "recording" not in state
+    )
+    if st.button("Evaluate pair", icon=":material/play_arrow:", type="primary", disabled=eval_disabled):
         try:
-            sample = parse_sample(uploaded.getvalue()) if uploaded else demo_sample()
+            if source == "Demo fixture":
+                sample = demo_sample()
+            elif source == "Automatic recording":
+                sample = parse_sample(recording_json.encode("utf-8"))
+            else:
+                sample = parse_sample(uploaded.getvalue())
             run = make_review(sample, source)
             if input_id[-1]:
                 run["static_findings"] = [r["vulnerability_name"] for r in state.analysis["heuristic_weaknesses"]]
